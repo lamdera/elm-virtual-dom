@@ -1277,7 +1277,8 @@ function _VirtualDom_diffHelp(x, y, eventNode, tNode, outerThunkEventNode)
 					__reinsert: false
 				};
 			}
-			y.__node = y.__thunk();
+			// Usually already done by `_VirtualDom_forceThunks`.
+			y.__node || (y.__node = y.__thunk());
 			var thunkEventNode = _VirtualDom_updateThunkEventNode(tNode, outerThunkEventNode, eventNode);
 			return _VirtualDom_diffHelp(x.__node, y.__node, thunkEventNode, tNode, thunkEventNode);
 		}
@@ -1938,6 +1939,156 @@ function _VirtualDom_applyPatches(rootDomNode, oldVirtualNode, newVirtualNode, e
 	return newDomNode;
 }
 
+// `lazy` functions are user code that otherwise runs in the middle of changing the DOM. If one
+// throws there, the page is left half way between two views. elm/browser calls this function
+// first, with the same nodes as it later passes to `_VirtualDom_diff`, to run all the `lazy`
+// functions needed for drawing `y`: if one throws, nothing has been changed yet.
+//
+// `x` is what is currently drawn at the same place, or `undefined`. It is only used for finding
+// `lazy` nodes that don’t need to run again. Pairing up nodes a little differently than the real
+// diffing does is fine: A node is only reused if it comes from the same function and arguments.
+function _VirtualDom_forceThunks(x, y)
+{
+	while (true)
+	{
+		while (x && x.$ === __2_TAGGER)
+		{
+			x = x.__node;
+		}
+
+		while (y.$ === __2_TAGGER)
+		{
+			y = y.__node;
+		}
+
+		// Already drawn, so everything in it has already run.
+		if (x === y)
+		{
+			return;
+		}
+
+		var xIsThunk = x && x.$ === __2_THUNK;
+
+		if (y.$ !== __2_THUNK)
+		{
+			if (!xIsThunk)
+			{
+				break;
+			}
+			x = x.__node;
+			continue;
+		}
+
+		if (xIsThunk)
+		{
+			var xRefs = x.__refs;
+			var yRefs = y.__refs;
+			var i = xRefs.length;
+			var same = i === yRefs.length;
+			while (same && i--)
+			{
+				same = xRefs[i] === yRefs[i];
+			}
+			if (same)
+			{
+				y.__node = x.__node;
+				return;
+			}
+			x = x.__node;
+		}
+
+		y = y.__node || (y.__node = y.__thunk());
+	}
+
+	var yKeyed = y.$ === __2_KEYED_NODE;
+
+	if (!yKeyed && y.$ !== __2_NODE)
+	{
+		return;
+	}
+
+	var xKeyed = x && x.$ === __2_KEYED_NODE;
+	var xKids = x && (xKeyed || x.$ === __2_NODE) ? x.__kids : [];
+
+	for (var kids = y.__kids, i = 0; i < kids.length; i++)
+	{
+		var xKid = xKeyed && yKeyed
+			? x.__kidsMap[kids[i].a]
+			: xKids[i] && (xKeyed ? xKids[i].b : xKids[i]);
+		_VirtualDom_forceThunks(xKid, yKeyed ? kids[i].b : kids[i]);
+	}
+}
+
+// Puts the last good view back after something threw in the middle of `_VirtualDom_applyPatches`,
+// such as the browser refusing an attribute name, or a setter of a custom element. We don’t know
+// how far it got, so the kids of the root node are rendered from scratch. The root node itself
+// stays (it might be `<body>`), and so does everything in it that isn’t ours.
+//
+// - `x` is the last good virtual node, that all of the DOM matched before.
+// - `y` is the one that could not be drawn.
+function _VirtualDom_restore(rootDomNode, x, y, eventNode)
+{
+	var tNode = rootDomNode.elmTree;
+
+	while (x.$ === __2_TAGGER || x.$ === __2_THUNK)
+	{
+		if (x.$ === __2_TAGGER)
+		{
+			eventNode = _VirtualDom_restoreEventNode(x.__tagger, eventNode);
+		}
+		x = x.__node;
+	}
+
+	while (y.$ === __2_TAGGER || y.$ === __2_THUNK)
+	{
+		y = y.__node;
+	}
+
+	var xKeyed = x.$ === __2_KEYED_NODE;
+
+	// A text or custom node at the root has no kids. Drawing it is the last thing that happens.
+	if (!xKeyed && x.$ !== __2_NODE)
+	{
+		return;
+	}
+
+	// If the root nodes are of different kinds, the new one was never put in place of the old one.
+	if ((y.$ === __2_NODE || y.$ === __2_KEYED_NODE) && x.__tag === y.__tag && x.__namespace === y.__namespace)
+	{
+		_VirtualDom_applyFacts(rootDomNode, eventNode, y.__facts, x.__facts);
+	}
+
+	// Marks where our kids are, among any that aren’t ours.
+	var marker = _VirtualDom_doc.createTextNode('');
+	for (var key in tNode.__children)
+	{
+		var kidDomNode = tNode.__children[key].__domNode;
+		if (kidDomNode && kidDomNode.parentNode === rootDomNode)
+		{
+			marker.parentNode || rootDomNode.insertBefore(marker, kidDomNode);
+			rootDomNode.removeChild(kidDomNode);
+		}
+	}
+	marker.parentNode || rootDomNode.appendChild(marker);
+
+	tNode.__children = Object.create(null);
+
+	for (var kids = x.__kids, i = 0; i < kids.length; i++)
+	{
+		var childTNode = _VirtualDom_createTNode(undefined);
+		var childDomNode = _VirtualDom_render(xKeyed ? kids[i].b : kids[i], eventNode, childTNode, undefined);
+		tNode.__children[xKeyed ? kids[i].a : i] = childTNode;
+		rootDomNode.insertBefore(childDomNode, marker);
+	}
+
+	rootDomNode.removeChild(marker);
+}
+
+function _VirtualDom_restoreEventNode(tagger, eventNode)
+{
+	return function (msg, isSync) { return eventNode(tagger(msg), isSync) };
+}
+
 function _VirtualDom_applyPatchRedraw(x, y, eventNode, tNode)
 {
 	var domNode = tNode.__domNode;
@@ -1945,8 +2096,18 @@ function _VirtualDom_applyPatchRedraw(x, y, eventNode, tNode)
 	var isTextNode = domNode.nodeType === 3;
 	// Reset children before rendering afresh. Otherwise we might keep references to old children
 	// if the new render results in fewer children.
+	var oldChildren = tNode.__children;
 	tNode.__children = Object.create(null);
-	var newNode = _VirtualDom_render(y, eventNode, tNode, undefined);
+	try
+	{
+		var newNode = _VirtualDom_render(y, eventNode, tNode, undefined);
+	}
+	catch (error)
+	{
+		// The old DOM node is still in place. `_VirtualDom_restore` needs to know its children.
+		tNode.__children = oldChildren;
+		throw error;
+	}
 
 	// An extension might have removed the element. In this case, we are redrawing because `x` and `y`
 	// have changed a lot, implying that the structure has changed significantly, and that they can’t
